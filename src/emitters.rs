@@ -1,10 +1,11 @@
 use prism::Context;
-use prism::drawable::{Component, Drawable};
+use prism::drawable::{Area, Component, Drawable, Layout};
 use prism::events::{
     DynEvent, Key, KeyboardEvent, KeyboardState, MouseButton, MouseEvent, MouseState, OnEvent,
-    WindowEvent, on_event,
+    OnChange, Timer, WindowEvent, on_change, on_event,
 };
 use uuid::Uuid;
+use std::time::{Duration, Instant};
 
 
 use crate::events as event;
@@ -311,26 +312,50 @@ impl<D: Drawable + Clone> OnEvent<KeyboardEvent> for TextInput<D> {
     }
 }
 
-#[derive(Debug, Component, Clone)]
+#[derive(Debug, Component)]
 #[events(event::Scrollable, MouseEvent, WindowEvent, event::Press, NavigationChanged)]
-pub struct Scrollable<D: Drawable + Clone>(Column, pub D, #[skip] DeferredPress);
+pub struct Scrollable<D: Drawable + Clone>(ScrollLayout, pub D, #[skip] DeferredPress, #[skip] Timer);
+
+impl<D: Drawable + Clone> Clone for Scrollable<D> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), self.1.clone(), DeferredPress::default(), Timer::default())
+    }
+}
+
 impl<D: Drawable + Clone> Scrollable<D> {
-    pub fn scroll(&self) -> f32 {self.0.scroll()}
-    pub fn set_scroll(&mut self, offset: f32) {self.0.set_scroll(offset);}
-    pub fn adjust_scroll(&mut self, delta: f32) {self.0.adjust_scroll(delta);}
+    pub fn scroll(&self) -> f32 {self.0.column.scroll()}
+    pub fn set_scroll(&mut self, offset: f32) {
+        self.stop();
+        self.0.column.set_scroll(offset);
+    }
+    pub fn adjust_scroll(&mut self, delta: f32) {
+        self.stop();
+        self.0.column.adjust_scroll(delta);
+    }
+
+    fn stop(&mut self) {
+        self.0.drag.stop();
+        self.3.cancel();
+    }
+
+    fn schedule(&mut self) {
+        if !self.0.drag.down || self.0.drag.pending == 0.0 {self.3.cancel();}
+        // Preserve an armed deadline even when touches arrive more frequently.
+        else if !self.3.is_active() {self.3.reset(Duration::from_millis(8));}
+    }
 
     pub fn new(child: D) -> Self {
         let layout = Column::new(
             0.0, Offset::Start, Size::Fit, Padding::default(), Some(ScrollAnchor::Start),
         );
-        Self(layout, child, DeferredPress::default())
+        Self(ScrollLayout::new(layout), child, DeferredPress::default(), Timer::default())
     }
 
     pub fn end(child: D) -> Self {
         let layout = Column::new(
             0.0, Offset::Start, Size::Fit, Padding::default(), Some(ScrollAnchor::End),
         );
-        Self(layout, child, DeferredPress::default())
+        Self(ScrollLayout::new(layout), child, DeferredPress::default(), Timer::default())
     }
 }
 
@@ -338,7 +363,7 @@ impl<D: Drawable + Clone> Scrollable<D> {
 impl<D: Drawable + Clone> OnEvent<event::Scrollable> for Scrollable<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::Scrollable) -> Vec<Box<dyn DynEvent>> {
         let event::Scrollable::ScrollTo(y) = incoming;
-        self.0.set_scroll(y);
+        self.set_scroll(y);
         prism::events![incoming]
     }
 }
@@ -346,6 +371,19 @@ impl<D: Drawable + Clone> OnEvent<event::Scrollable> for Scrollable<D> {
 #[on_event]
 impl<D: Drawable + Clone> OnEvent<MouseEvent> for Scrollable<D> {
     fn on(&mut self, ctx: &mut Context, incoming: MouseEvent) -> Vec<Box<dyn DynEvent>> {
+        let time = Instant::now();
+        self.0.drag.sync(self.0.column.scroll());
+        match incoming.state {
+            MouseState::Pressed(MouseButton::Left) => {
+                self.stop();
+                if ctx.window.is_mobile && incoming.position.is_some() {self.0.drag.begin();}
+            }
+            MouseState::Released(MouseButton::Left) => {
+                // Finish at the visible offset; never snap to the finger on release.
+                self.stop();
+            }
+            _ => if incoming.position.is_none() {self.stop();},
+        }
         let mut events = self.2.mouse(ctx.window.is_mobile, incoming);
         for incoming in &events {
             if let Some(event::Press::Cancel(id)) = incoming.downcast_ref() {
@@ -355,19 +393,45 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for Scrollable<D> {
         if !self.2.claimed() {
             for incoming in &events {
                 if let Some(MouseEvent {state: MouseState::Scroll(_, y), position: Some(_)}) =
-                    incoming.downcast_ref() {self.0.adjust_scroll(*y);}
+                    incoming.downcast_ref() {
+                    let delta = if self.0.drag.down {self.0.drag.follow(*y, time)} else {*y};
+                    self.0.column.adjust_scroll(delta);
+                    self.0.drag.applied(self.0.column.scroll());
+                }
             }
             events.retain(|event| !matches!(event.downcast_ref::<MouseEvent>(),
                 Some(MouseEvent {state: MouseState::Scroll(..), ..})));
         }
+        self.schedule();
         events
+    }
+}
+
+#[on_change(self.3.next())]
+impl<D: Drawable + Clone> OnChange<()> for Scrollable<D> {
+    fn on_change(&mut self, _ctx: &mut Context, _: ()) {
+        // Wake the existing redraw path. Layout samples the motion at the time
+        // it is actually used, avoiding an 8 ms timer / display refresh beat.
+        self.schedule();
     }
 }
 
 #[on_event]
 impl<D: Drawable + Clone> OnEvent<event::Press> for Scrollable<D> {
-    fn on(&mut self, _ctx: &mut Context, incoming: event::Press) -> Vec<Box<dyn DynEvent>> {
-        self.2.press(incoming)
+    fn on(&mut self, ctx: &mut Context, incoming: event::Press) -> Vec<Box<dyn DynEvent>> {
+        match &incoming {
+            event::Press::Pending {position, ..} => {
+                self.stop();
+                if ctx.window.is_mobile && position.is_some() {self.0.drag.begin();}
+            }
+            event::Press::Commit(_) => self.stop(),
+            _ => {}
+        }
+        let events = self.2.press(incoming);
+        // A child's claim owns the raw gesture. A Cancel emitted by our own
+        // scroll recognition must not discard the newly accumulated distance.
+        if self.2.claimed() {self.stop();}
+        events
     }
 }
 
@@ -375,6 +439,7 @@ impl<D: Drawable + Clone> OnEvent<event::Press> for Scrollable<D> {
 impl<D: Drawable + Clone> OnEvent<WindowEvent> for Scrollable<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: WindowEvent) -> Vec<Box<dyn DynEvent>> {
         let mut events = Vec::new();
+        if matches!(incoming, WindowEvent::Focused(false) | WindowEvent::Resized(_)) {self.stop();}
         if matches!(incoming, WindowEvent::Focused(false)) && let Some(cancel) = self.2.cancel() {
             events.push(Box::new(cancel) as Box<dyn DynEvent>);
         }
@@ -387,9 +452,109 @@ impl<D: Drawable + Clone> OnEvent<WindowEvent> for Scrollable<D> {
 impl<D: Drawable + Clone> OnEvent<NavigationChanged> for Scrollable<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: NavigationChanged) -> Vec<Box<dyn DynEvent>> {
         let mut events = Vec::new();
+        self.stop();
         if let Some(cancel) = self.2.cancel() {events.push(Box::new(cancel) as Box<dyn DynEvent>);}
         events.push(Box::new(incoming));
         events
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScrollLayout {
+    column: Column,
+    drag: DragScroll,
+}
+
+impl ScrollLayout {
+    fn new(column: Column) -> Self {Self {column, drag: DragScroll::default()}}
+}
+
+impl Layout for ScrollLayout {
+    fn request_width(&mut self, children: Vec<(f32, f32)>) -> (f32, f32) {
+        self.column.request_width(children)
+    }
+    fn assign_width(&mut self, width: f32) -> Vec<f32> {self.column.assign_width(width)}
+    fn request_height(&mut self, width: f32, children: Vec<(f32, f32)>) -> (f32, f32) {
+        self.column.request_height(width, children)
+    }
+    fn layout(&mut self, size: (f32, f32)) -> Vec<Area> {
+        self.drag.sync(self.column.scroll());
+        let delta = self.drag.advance(Instant::now());
+        if delta != 0.0 {
+            self.column.adjust_scroll(delta);
+            self.drag.applied(self.column.scroll());
+        }
+        let areas = self.column.layout(size);
+        self.drag.sync(self.column.scroll());
+        areas
+    }
+}
+
+/// Ease toward the drag target between touch callbacks, after tap arbitration.
+#[derive(Debug, Default)]
+struct DragScroll {
+    down: bool,
+    pending: f32,
+    velocity: f32,
+    updated: Option<Instant>,
+    expected: Option<f32>,
+}
+
+impl Clone for DragScroll {
+    fn clone(&self) -> Self {Self::default()}
+}
+
+impl DragScroll {
+    fn stop(&mut self) {*self = Self::default();}
+    fn begin(&mut self) {self.stop(); self.down = true;}
+
+    fn sync(&mut self, scroll: f32) {
+        // Column clamps during layout. Do not keep an invisible backlog at an
+        // edge: reversing the finger should move the content immediately.
+        if self.expected.take().is_some_and(|expected| expected != scroll) {
+            self.pending = 0.0;
+            self.velocity = 0.0;
+            self.updated = None;
+        }
+    }
+
+    fn applied(&mut self, scroll: f32) {self.expected = Some(scroll);}
+
+    fn follow(&mut self, delta: f32, time: Instant) -> f32 {
+        if !self.down || !delta.is_finite() {return 0.0;}
+        // Advance the old target first. A newly arrived sample cannot move the
+        // content instantly or borrow time from an idle pause.
+        let step = self.advance(time);
+        self.pending += delta;
+        if self.pending * self.velocity < 0.0 {self.velocity = 0.0;}
+        step
+    }
+
+    fn advance(&mut self, time: Instant) -> f32 {
+        if !self.down {return 0.0;}
+        let elapsed = self.updated.map(|previous| time.saturating_duration_since(previous).as_secs_f32())
+            .unwrap_or(0.0);
+        if self.updated.is_none_or(|previous| time >= previous) {self.updated = Some(time);}
+        let before = self.pending;
+        if before.abs() <= 0.02 {
+            self.pending = 0.0;
+            self.velocity = 0.0;
+        } else if elapsed > 0.0 {
+            // Exact critically damped motion toward the current target. Speed
+            // remains continuous when input arrives in uneven batches. Cap a
+            // stalled update so resuming never flushes the entire lag at once.
+            let elapsed = elapsed.min(0.032);
+            let response = 54.0;
+            let decay = (-response * elapsed).exp();
+            let carry = response * before - self.velocity;
+            let remaining = (before + carry * elapsed) * decay;
+            self.velocity = (self.velocity + response * carry * elapsed) * decay;
+            if before * remaining <= 0.0 || remaining.abs() <= 0.02 {
+                self.pending = 0.0;
+                self.velocity = 0.0;
+            } else {self.pending = remaining;}
+        }
+        before - self.pending
     }
 }
 
@@ -495,7 +660,14 @@ impl DeferredPress {
                 // Cancellation is sticky, even if the pointer returns to its origin.
                 events.push(Box::new(event::Press::Cancel(id)));
                 if matches!(mouse.state, MouseState::Scroll(..)) {
-                    mouse.state = MouseState::Scroll(gesture.scroll.0, gesture.scroll.1);
+                    let (x, y) = gesture.scroll;
+                    let distance = x.hypot(y);
+                    // Consume the mobile recognition distance instead of replaying
+                    // that withheld movement as a jump when scrolling first starts.
+                    let scale = if mobile && distance > 0.0 {
+                        ((distance - slop) / distance).max(0.0)
+                    } else {1.0};
+                    mouse.state = MouseState::Scroll(x * scale, y * scale);
                 }
             }
             if mouse.state == MouseState::Released(MouseButton::Left) {

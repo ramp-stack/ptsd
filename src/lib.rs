@@ -15,3 +15,13 @@ pub mod interactions;
 pub mod utils;
 pub mod validation;
 pub use validation::{Validate, Validator, Watched};
+
+pub mod media;
+pub mod content;
+pub mod icons;
+pub mod avatar;
+pub mod number;
+pub mod input;
+pub mod selection;
+pub mod task;
+pub use image;
