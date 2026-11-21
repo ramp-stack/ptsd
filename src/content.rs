@@ -20,7 +20,7 @@ impl Event for FormEvent {
     }
 }
 
-/// Scrollable form content that reveals the focused field.
+/// Scrollable content that reveals selected children and focused fields.
 #[derive(Debug, Clone)]
 pub struct Content {
     inner: ContentInner,
@@ -29,6 +29,9 @@ pub struct Content {
     top: std::cell::Cell<f32>,
     last_top: f32,
     reveal: bool,
+    reveal_child: Option<usize>,
+    content_height: f32,
+    scroll_anchor: Option<(f32, f32)>,
 }
 
 impl Content {
@@ -36,11 +39,22 @@ impl Content {
         Self {
             inner: ContentInner::new(offset, children, validation),
             focused: None, last_size: (0.0, 0.0), top: std::cell::Cell::new(0.0), last_top: 0.0,
-            reveal: false,
+            reveal: false, reveal_child: None, content_height: 0.0, scroll_anchor: None,
         }
     }
 
-    fn focused_input(&self, layout: &prism::drawable::LayoutTree) -> Option<(Uuid, f32, f32)> {
+    pub fn reveal_child(&mut self, index: usize) {self.reveal_child = Some(index);}
+
+    pub fn retain_scroll_from(&mut self, old: &Content) {
+        let scroll = old.inner.children.scroll();
+        self.inner.children.set_scroll(scroll);
+        self.last_size = old.last_size;
+        self.scroll_anchor = (self.inner.layout.1 == Offset::End && scroll > 0.0)
+            .then_some(old.scroll_anchor.unwrap_or((scroll, old.content_height)));
+        if old.reveal_child.is_none() {self.reveal_child = None;}
+    }
+
+    pub fn focused_input(&self, layout: &prism::drawable::LayoutTree) -> Option<(Uuid, f32, f32)> {
         let (scroll_offset, scroll_tree) = layout.1.first()?;
         let (body_offset, body_tree) = scroll_tree.1.first()?;
         let offset = (scroll_offset.0 + body_offset.0, scroll_offset.1 + body_offset.1);
@@ -48,7 +62,10 @@ impl Content {
         self.inner.children.1.draw(body_tree, offset, (-1e6, -1e6, 2e6, 2e6))
             .into_iter().find_map(|instruction| match instruction.item {
                 prism::drawable::Item::Text(text) if text.focused && text.cursor.is_some() => {
-                    Some((text.id, instruction.offset.1, text.size().1))
+                    let top = instruction.offset.1.max(instruction.bound.1);
+                    let bottom = (instruction.offset.1 + text.size().1)
+                        .min(instruction.bound.1 + instruction.bound.3);
+                    Some((text.id, top, (bottom - top).max(0.0)))
                 }
                 _ => None,
             })
@@ -68,7 +85,32 @@ impl Drawable for Content {
     fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
 
     fn layout(&mut self, size: (f32, f32)) -> prism::drawable::LayoutTree {
-        let layout = Drawable::layout(&mut self.inner, size);
+        let scroll = self.inner.children.scroll();
+        let resize = if self.inner.layout.1 == Offset::End && scroll > 0.0 && self.last_size.1 > 0.0 {
+            self.last_size.1 - size.1
+        } else {0.0};
+        let mut layout = Drawable::layout(&mut self.inner, size);
+        self.content_height = layout.1.first().and_then(|(_, scroll)| scroll.1.first())
+            .map_or(0.0, |(_, body)| body.0.1);
+        let (scroll, growth) = self.scroll_anchor.take().map_or((scroll, 0.0), |(scroll, height)| {
+            (scroll, (self.content_height - height).max(0.0))
+        });
+        let adjustment = growth + resize;
+        if adjustment.is_finite() && adjustment != 0.0 {
+            self.inner.children.set_scroll(scroll + adjustment);
+            layout = Drawable::layout(&mut self.inner, size);
+        }
+        if let Some(index) = self.reveal_child.take()
+            && let Some((_, viewport)) = layout.1.first()
+            && let Some((body_offset, body)) = viewport.1.first()
+            && let Some((offset, child)) = body.1.get(index)
+        {
+            let delta = body_offset.1 + offset.1 - ((viewport.0.1 - child.0.1) / 2.0).max(0.0);
+            if delta.is_finite() && delta != 0.0 {
+                self.inner.children.adjust_scroll(delta);
+                layout = Drawable::layout(&mut self.inner, size);
+            }
+        }
         let id = self.focused_input(&layout).map(|(id, ..)| id);
         let reposition = id != self.focused || size != self.last_size || self.top.get() != self.last_top;
         self.focused = id;
