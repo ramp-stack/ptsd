@@ -30,6 +30,15 @@ impl Number {
         }
         self.value()
     }
+
+    pub async fn changed(&mut self) -> f64 {
+        let previous = self.value;
+        loop {
+            let current = self.value();
+            if current != previous {return current;}
+            self.next().await;
+        }
+    }
 }
 impl From<f64> for Number {
     fn from(value: f64) -> Self {Self {value, source: None}}

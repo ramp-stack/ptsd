@@ -59,7 +59,7 @@ impl _InputField {
     pub fn error(&mut self, error: bool) {
         if self.3 != error {
             self.3 = error;
-            self.1.display(if error {"error"} else {"default"});
+            self.1.display(if error {"error"} else if self.4 {"focus"} else {"default"});
         }
     }
 }
@@ -68,20 +68,22 @@ impl _InputField {
 impl OnEvent<event::TextInput> for _InputField {
     fn on(&mut self, ctx: &mut Context, event: event::TextInput) -> Vec<Box<dyn DynEvent>> {
         match &event {
-            event::TextInput::Hover(true) if !self.3 => {self.1.display("hover");}
-            event::TextInput::Focused(true) => {
+            event::TextInput::Hover(hovered) if !self.3 && !self.4 => {
+                self.1.display(if *hovered {"hover"} else {"default"});
+            }
+            event::TextInput::Focused(true) if !self.4 => {
                 ctx.emit(ShowKeyboard::Show {dismiss_padding: self.5});
-                if !self.4 {ctx.hardware.trigger_haptic();}
+                ctx.hardware.trigger_haptic();
                 self.4 = true;
                 self.6 = ctx.hardware.keyboard().visible();
-                self.1.display("focus");
+                self.1.display(if self.3 {"error"} else {"focus"});
             }
-            event::TextInput::Focused(false) => {
+            event::TextInput::Focused(false) if self.4 => {
                 self.4 = false;
                 self.6 = false;
                 self.1.display(if self.3 {"error"} else {"default"});
             }
-            _ => {self.1.display("default");}
+            _ => {},
         }
         prism::events![event]
     }

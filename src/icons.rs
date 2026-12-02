@@ -41,4 +41,5 @@ icons! {
     Up => "up", Wallet => "wallet", Warning => "warning", X => "x",
     Leave => "leave", Capture => "capture",
     Mute => "mute", Unmute => "unmute",
+    Report => "report",
 }

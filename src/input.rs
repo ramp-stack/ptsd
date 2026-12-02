@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub enum TextInputEvent {
     Focus {id: Uuid},
+    Blur {id: Uuid},
     Submit {id: Uuid},
     Changed {id: Uuid, value: String},
     Set {id: Uuid, value: String},

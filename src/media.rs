@@ -9,11 +9,122 @@ use prism::air::{Contract, Metadata, Id, Name, Instance};
 use prism::events::Event;
 use serde::{Serialize, Serializer, Deserialize, Deserializer};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 type JpegData = (Arc<[u8]>, (u32, u32));
+
+/// A shared, local review of one immutable media source. Approval is a contiguous
+/// prefix of complete frames; a renderer must never play beyond that prefix.
+#[derive(Clone, Debug)]
+pub struct MediaProgress {
+    state: Arc<Mutex<MediaProgressState>>,
+    observed: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MediaProgressSnapshot {
+    pub source: Option<Arc<::media::Video>>,
+    pub approved: Duration,
+    pub complete: bool,
+    pub flagged: bool,
+    pub failed: bool,
+}
+
+#[derive(Debug, Default)]
+struct MediaProgressState {
+    snapshot: MediaProgressSnapshot,
+    revision: u64,
+    waiters: Vec<Weak<MediaProgressWaiter>>,
+}
+#[derive(Debug)]
+struct MediaProgressWaiter(Mutex<Option<std::task::Waker>>);
+
+/// The completed review cache may refer to progress without retaining decoded media.
+#[derive(Clone, Debug)]
+pub struct MediaProgressWeak(Weak<Mutex<MediaProgressState>>);
+impl MediaProgressWeak {
+    pub fn upgrade(&self) -> Option<MediaProgress> {
+        self.0.upgrade().map(|state| MediaProgress {state, observed: 0})
+    }
+}
+
+impl MediaProgress {
+    pub fn new() -> Self {
+        Self {state: Arc::new(Mutex::new(MediaProgressState::default())), observed: 0}
+    }
+    pub fn same(&self, other: &Self) -> bool {Arc::ptr_eq(&self.state, &other.state)}
+    pub fn downgrade(&self) -> MediaProgressWeak {MediaProgressWeak(Arc::downgrade(&self.state))}
+    pub fn snapshot(&self) -> MediaProgressSnapshot {self.state.lock().unwrap().snapshot.clone()}
+    pub fn set_source(&self, source: Arc<::media::Video>) {
+        self.update(move |state| {
+            if state.source.is_some() || state.complete || state.failed {return false;}
+            state.source = Some(source);
+            true
+        });
+    }
+    pub fn approve(&self, until: Duration) {
+        self.update(|state| {
+            let Some(source) = &state.source else {return false;};
+            let until = until.min(source.duration());
+            if state.complete || state.failed || until <= state.approved {return false;}
+            state.approved = until;
+            true
+        });
+    }
+    pub fn finish(&self, flagged: bool) {
+        self.update(|state| {
+            // A positive finding always wins, including after a playback error.
+            // An interrupted review cannot later become clear by accident.
+            if state.flagged || (!flagged && (state.complete || state.failed)) {return false;}
+            state.complete = true;
+            state.flagged = flagged;
+            state.failed = false;
+            if !flagged && let Some(source) = &state.source {state.approved = source.duration();}
+            true
+        });
+    }
+    pub fn fail(&self) {
+        self.update(|state| {
+            if state.complete || state.failed {return false;}
+            state.failed = true;
+            true
+        });
+    }
+    pub async fn next(&mut self) -> MediaProgressSnapshot {
+        let waiter = Arc::new(MediaProgressWaiter(Mutex::new(None)));
+        let mut registered = false;
+        std::future::poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap();
+            if self.observed != state.revision {
+                self.observed = state.revision;
+                return std::task::Poll::Ready(state.snapshot.clone());
+            }
+            *waiter.0.lock().unwrap() = Some(cx.waker().clone());
+            if !registered {
+                state.waiters.retain(|waiter| waiter.strong_count() > 0);
+                state.waiters.push(Arc::downgrade(&waiter));
+                registered = true;
+            }
+            std::task::Poll::Pending
+        }).await
+    }
+    fn update(&self, change: impl FnOnce(&mut MediaProgressSnapshot) -> bool) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap();
+            if !change(&mut state.snapshot) {return;}
+            state.revision = state.revision.wrapping_add(1);
+            std::mem::take(&mut state.waiters)
+        };
+        for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
+            if let Some(waker) = waiter.0.lock().unwrap().take() {waker.wake();}
+        }
+    }
+}
+impl Default for MediaProgress {
+    fn default() -> Self {Self::new()}
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Photo {

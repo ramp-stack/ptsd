@@ -236,7 +236,10 @@ impl<D: Drawable + Clone> TextInput<D> {
 impl<D: Drawable + Clone> OnEvent<event::Selectable> for TextInput<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::Selectable) -> Vec<Box<dyn DynEvent>> {
         if let event::Selectable::Selected(selected) = incoming {
-            if let Some(focus) = &mut self.2 {*focus = selected;}
+            if let Some(focus) = &mut self.2 {
+                if *focus == selected {return prism::events![incoming];}
+                *focus = selected;
+            }
             return prism::events![event::TextInput::Focused(selected), incoming];
         }
         prism::events![incoming]
@@ -247,7 +250,11 @@ impl<D: Drawable + Clone> OnEvent<event::Selectable> for TextInput<D> {
 impl<D: Drawable + Clone> OnEvent<event::TextInput> for TextInput<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::TextInput) -> Vec<Box<dyn DynEvent>> {
         if let event::TextInput::Focused(focused) = incoming
-            && let Some(focus) = &mut self.2 {*focus = focused;}
+            && let Some(focus) = &mut self.2
+        {
+            if *focus == focused {return vec![];}
+            *focus = focused;
+        }
         prism::events![incoming]
     }
 }
@@ -260,12 +267,16 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for TextInput<D> {
         let mut events: Vec<Box<dyn DynEvent>> = vec![];
         match mouse.state {
             MouseState::Pressed(MouseButton::Left) if mouse.position.is_some() => {
-                if let Some(focus) = &mut self.2 {*focus = true;}
-                events.push(Box::new(event::TextInput::Focused(true)));
+                if self.2 != Some(true) {
+                    if let Some(focus) = &mut self.2 {*focus = true;}
+                    events.push(Box::new(event::TextInput::Focused(true)));
+                }
             }
             MouseState::Pressed(MouseButton::Left) if mouse.position.is_none() && !mobile => {
-                if let Some(focus) = &mut self.2 {*focus = false;}
-                events.push(Box::new(event::TextInput::Focused(false)));
+                if self.2 != Some(false) {
+                    if let Some(focus) = &mut self.2 {*focus = false;}
+                    events.push(Box::new(event::TextInput::Focused(false)));
+                }
             }
             MouseState::Moved | MouseState::Scroll(..) if !mobile && !self.2.unwrap_or_default() => {
                 events.push(Box::new(event::TextInput::Hover(mouse.position.is_some())));
@@ -374,11 +385,11 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for Scrollable<D> {
         let time = Instant::now();
         self.0.drag.sync(self.0.column.scroll());
         match incoming.state {
-            MouseState::Pressed(MouseButton::Left) => {
+            MouseState::Pressed(MouseButton::Left) | MouseState::ScrollStarted => {
                 self.stop();
                 if ctx.window.is_mobile && incoming.position.is_some() {self.0.drag.begin();}
             }
-            MouseState::Released(MouseButton::Left) => {
+            MouseState::Released(MouseButton::Left) | MouseState::ScrollEnded => {
                 // Finish at the visible offset; never snap to the finger on release.
                 self.stop();
             }

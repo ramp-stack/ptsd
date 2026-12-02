@@ -289,7 +289,9 @@ impl Layout for Row {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct Column(f32, Offset, Size, Padding, Option<Arc<Mutex<f32>>>, ScrollAnchor, Vec<SizeRange>);
+pub struct Column(
+    f32, Offset, Size, Padding, Option<Arc<Mutex<f32>>>, ScrollAnchor, Vec<SizeRange>, Option<usize>,
+);
 
 impl PartialEq for Column {
     fn eq(&self, other: &Self) -> bool {
@@ -298,6 +300,7 @@ impl PartialEq for Column {
         && self.2 == other.2
         && self.3 == other.3
         && self.5 == other.5
+        && self.7 == other.7
     }
 }
 
@@ -306,6 +309,16 @@ impl Column {
         Column(
             spacing, offset, size, padding,
             scroll.is_some().then_some(Arc::new(Mutex::new(0.0))), scroll.unwrap_or_default(), vec![],
+            None,
+        )
+    }
+
+    /// Give a child its preferred height before expanding others, when that child is present.
+    pub fn prioritized(spacing: f32, offset: Offset, size: Size, padding: Padding, scroll: Option<ScrollAnchor>, child: usize) -> Self {
+        Column(
+            spacing, offset, size, padding,
+            scroll.is_some().then_some(Arc::new(Mutex::new(0.0))), scroll.unwrap_or_default(), vec![],
+            Some(child),
         )
     }
 
@@ -377,15 +390,24 @@ impl Layout for Column {
     fn layout(&mut self, col_size: (f32, f32)) -> Vec<Area> {
         let col_size = self.3.adjust_size(col_size);
         let col_size = (col_size.0.max(0.0), col_size.1.max(0.0));
-        let ranges: Vec<_> = self.6.iter().map(|child| (child.min_height, child.max_height)).collect();
+        let mut ranges: Vec<_> = self.6.iter().map(|child| (child.min_height, child.max_height)).collect();
         let visible: Vec<usize> = (0..ranges.len()).filter(|&i| ranges[i].1 > 0.0).collect();
+        let spacing = self.0 * visible.len().saturating_sub(1) as f32;
+        if let Some(priority) = self.7
+            && ranges.get(priority).is_some_and(|range| range.1 > 0.0)
+        {
+            let minimum: f32 = visible.iter().filter(|&&index| index != priority)
+                .map(|&index| ranges[index].0).sum();
+            let height = (col_size.1 - spacing - minimum)
+                .clamp(ranges[priority].0, ranges[priority].1);
+            ranges[priority] = (height, height);
+        }
         let expanded = UniformExpand::get(
             visible.iter().map(|&i| ranges[i]).collect(), col_size.1, self.0
         );
         let mut heights = vec![0.0; ranges.len()];
         visible.iter().zip(expanded).for_each(|(&i, h)| heights[i] = h);
 
-        let spacing = self.0 * visible.len().saturating_sub(1) as f32;
         let content_height = heights.iter().sum::<f32>() + spacing;
 
         let max_scroll = (content_height - col_size.1).max(0.0);

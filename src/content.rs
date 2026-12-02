@@ -24,11 +24,10 @@ impl Event for FormEvent {
 #[derive(Debug, Clone)]
 pub struct Content {
     inner: ContentInner,
-    focused: Option<Uuid>,
+    focused: Option<(Uuid, f32)>,
     last_size: (f32, f32),
     top: std::cell::Cell<f32>,
     last_top: f32,
-    reveal: bool,
     reveal_child: Option<usize>,
     content_height: f32,
     scroll_anchor: Option<(f32, f32)>,
@@ -39,7 +38,7 @@ impl Content {
         Self {
             inner: ContentInner::new(offset, children, validation),
             focused: None, last_size: (0.0, 0.0), top: std::cell::Cell::new(0.0), last_top: 0.0,
-            reveal: false, reveal_child: None, content_height: 0.0, scroll_anchor: None,
+            reveal_child: None, content_height: 0.0, scroll_anchor: None,
         }
     }
 
@@ -111,12 +110,24 @@ impl Drawable for Content {
                 layout = Drawable::layout(&mut self.inner, size);
             }
         }
-        let id = self.focused_input(&layout).map(|(id, ..)| id);
-        let reposition = id != self.focused || size != self.last_size || self.top.get() != self.last_top;
-        self.focused = id;
+        let focused = self.focused_input(&layout);
+        let field = focused.map(|(id, _, height)| (id, height));
+        let reposition = field != self.focused || size != self.last_size || self.top.get() != self.last_top;
+        self.focused = field;
         self.last_size = size;
         self.last_top = self.top.get();
-        if reposition {self.reveal = id.is_some();}
+        if reposition && let Some((_, y, height)) = focused {
+            let margin = 16.0_f32.min((layout.0.1 - height).max(0.0) / 2.0);
+            let target = y.clamp(margin, (layout.0.1 - height - margin).max(margin));
+            let delta = y - target;
+            if delta.is_finite() && delta != 0.0 {
+                // Reveal before drawing: the keyboard can shrink this viewport
+                // before an async callback runs. A clipped native editor would
+                // otherwise disappear from the frame and lose its responder.
+                self.inner.children.adjust_scroll(delta);
+                layout = Drawable::layout(&mut self.inner, size);
+            }
+        }
         layout
     }
 
@@ -125,14 +136,6 @@ impl Drawable for Content {
         self.inner.draw(layout, offset, bound)
     }
     fn event(&mut self, ctx: &mut Context, layout: &prism::drawable::LayoutTree, event: Box<dyn DynEvent>) {
-        if let Some(RevealFocusedInput(id)) = event.downcast_ref() && *id == self.id() {
-            if let Some((_, y, height)) = self.focused_input(layout) {
-                let target = (128.0 - self.top.get())
-                    .clamp(16.0, (layout.0.1 - height - 16.0).max(16.0));
-                self.event(ctx, layout, Box::new(AdjustScrollEvent::Vertical(y - target)));
-            }
-            return;
-        }
         if let Some(AdjustScrollEvent::Vertical(delta)) = event.downcast_ref() {
             // The scroll layout clamps this to the real content bounds. Never
             // enlarge the content just to reach the preferred focus position.
@@ -143,30 +146,12 @@ impl Drawable for Content {
     }
     fn changed(&mut self) -> prism::events::ListenFuture<'_> {
         Box::pin(async move {
-            if self.reveal {
-                return Box::new(|target: &mut dyn std::any::Any, ctx: &mut Context| {
-                    let target = target.downcast_mut::<Self>().unwrap();
-                    target.reveal = false;
-                    // Scope focus adjustments to this form, rather than
-                    // scrolling every content area receiving a global event.
-                    ctx.emit(RevealFocusedInput(target.id()));
-                }) as prism::events::ListenCallback;
-            }
             let callback = self.inner.changed().await;
             Box::new(move |target: &mut dyn std::any::Any, ctx: &mut Context| {
                 let target = target.downcast_mut::<Self>().unwrap();
                 callback(&mut target.inner, ctx);
             }) as prism::events::ListenCallback
         })
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RevealFocusedInput(Uuid);
-
-impl Event for RevealFocusedInput {
-    fn pass(&self, _ctx: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(self.clone());}
     }
 }
 
