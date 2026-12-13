@@ -111,6 +111,9 @@ impl IconResources {
             self.stored.get("ptsd_error").expect("IconResources corrupted.")
         }).clone());
     }
+    pub fn insert_svg<K: Display>(&mut self, key: K, icon: Svg) {
+        self.public.insert(key.to_string(), icon);
+    }
     pub fn get<K: Display>(&self, key: K) -> Svg {
         self.public.get(&key.to_string()).unwrap_or_else(|| {
             self.stored.get("ptsd_error").expect("IconResources corrupted.")

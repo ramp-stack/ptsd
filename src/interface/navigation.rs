@@ -86,7 +86,10 @@ impl Drawable for Box<dyn FlowContainer> {
     }
 }
 
-pub trait AppPage: Drawable {}
+pub trait AppPage: Drawable {
+    /// The outgoing page can prepare for navigation or return false to keep itself active.
+    fn before_navigation(&mut self, _ctx: &mut Context, _event: &NavigationEvent) -> bool {true}
+}
 downcast_rs::impl_downcast!(AppPage);
 clone_trait_object!(AppPage);
 
@@ -143,7 +146,8 @@ impl OnEvent<NavigationEvent> for Flow {
             self.current = Some(self.stored.remove(self.index));
         }
         if self.index != previous {ctx.emit(NavigationChanged);}
-        prism::events![event]
+        if matches!(event, NavigationEvent::Pop | NavigationEvent::Next) {vec![]}
+        else {prism::events![event]}
     }
 }
 
@@ -217,11 +221,19 @@ impl Pages {
         }
     }
     pub fn is_root(&self) -> bool {self.inner.is_left()}
+    pub fn root_name(&mut self) -> String {self.inner.left().current()}
 }
 
 #[on_event]
 impl OnEvent<NavigationEvent> for Pages {
     fn on(&mut self, ctx: &mut Context, event: NavigationEvent) -> Vec<Box<dyn DynEvent>> {
+        if !matches!(event, NavigationEvent::Error(_)) {
+            let current = self.current();
+            if !current.before_navigation(ctx, &event) {return vec![];}
+            current.event(ctx, &LayoutTree::default(), Box::new(prism::events::MediaEvent::Pause));
+            // Blur the outgoing page before storing or replacing it.
+            current.event(ctx, &LayoutTree::default(), Box::new(crate::events::TextInput::Focused(false)));
+        }
         match event {
             NavigationEvent::Push(flow, ..) => self.push(ctx, flow.unwrap()),
             NavigationEvent::Reset => self.try_back(ctx),

@@ -19,12 +19,21 @@ impl Button {
         callback: impl FnMut(&mut Context) + Clone + 'static, disableable: bool,
     ) -> Self {
         let button = _Button::new(
-            default, hover, pressed, disabled, feedback, callback, disableable,
+            default, hover, pressed, disabled, feedback, callback, disableable, false,
         );
-        Self(Stack::default(), emitters::Button::new(button))
+        Button(Stack::default(), emitters::Button::new(button))
     }
 
-
+    pub fn with_disabled(
+        default: impl Drawable, hover: Option<impl Drawable>, pressed: Option<impl Drawable>,
+        disabled: Option<impl Drawable>, feedback: Option<impl Drawable>,
+        callback: impl FnMut(&mut Context) + Clone + 'static, disableable: bool, is_disabled: bool,
+    ) -> Self {
+        let button = _Button::new(
+            default, hover, pressed, disabled, feedback, callback, disableable, is_disabled,
+        );
+        Button(Stack::default(), emitters::Button::new(button))
+    }
 }
 
 impl std::ops::Deref for Button {
@@ -51,8 +60,9 @@ impl _Button {
     pub fn new(
         default: impl Drawable, hover: Option<impl Drawable>, pressed: Option<impl Drawable>,
         disabled: Option<impl Drawable>, feedback: Option<impl Drawable>,
-        callback: impl FnMut(&mut Context) + Clone + 'static, disableable: bool,
+        callback: impl FnMut(&mut Context) + Clone + 'static, disableable: bool, is_disabled: bool,
     ) -> Self {
+        let selected = if is_disabled && disabled.is_some() {"disabled"} else {"default"};
         let mut items: Vec<(String, Box<dyn Drawable>)> = vec![
             ("default".to_string(), Box::new(default)),
         ];
@@ -60,9 +70,9 @@ impl _Button {
         if let Some(pressed) = pressed {items.push(("pressed".to_string(), Box::new(pressed)));}
         if let Some(disabled) = disabled {items.push(("disabled".to_string(), Box::new(disabled)));}
         if let Some(feedback) = feedback {items.push(("feedback".to_string(), Box::new(feedback)));}
-        Self {
-            layout: Stack::default(), displays: Enum::new(items, "default".to_string()),
-            disabled: false, on_click: Box::new(callback), disableable,
+        _Button {
+            layout: Stack::default(), displays: Enum::new(items, selected.to_string()),
+            disabled: is_disabled, on_click: Box::new(callback), disableable,
             is_pressed: false, feedback: Timer::default(),
         }
     }

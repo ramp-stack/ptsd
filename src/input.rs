@@ -3,6 +3,16 @@ use prism::Context;
 use prism::events::Event;
 use uuid::Uuid;
 
+use crate::media::SendEvent;
+
+#[derive(Debug, Clone)]
+pub struct ComposerDraft {
+    pub id: Uuid,
+    pub text: String,
+    pub attachments: Vec<(Uuid, SendEvent)>,
+    pub preparing: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum TextInputEvent {
     Focus {id: Uuid},

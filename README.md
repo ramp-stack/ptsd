@@ -93,6 +93,24 @@ it at the end. Both respond to scroll gestures and `ScrollTo`, clamping the posi
 content bounds as the viewport changes. Focusing or editing an input does not reposition the
 scrollable or add extra space around the content.
 
+`ContentChildren` uses one bounded scroll window for every source. `ready` keeps supplied
+controls, `deferred` builds an initial window with a context, and `recycled` starts that
+same window when its change listener runs. Start-aligned content begins with the first
+20 logical items; end-aligned content begins with the last 20. A builder can represent
+several logical items and receives only the range needed by the current window.
+
+At most 20 logical items participate in layout at once. Deferred row widgets and their
+listeners are dropped before replacements are built. Stored editable controls remain
+owned offscreen so their values, focus identity, and validation are not lost; this is an
+explicit exception to the widget-memory bound. Lightweight records and measured heights
+also remain available. Selection belongs to the owning control, not disposable rows.
+
+Two spacers preserve measured space and estimate unvisited rows. Scrolling in either
+direction builds the required window, including nested lists and grouped rows. Anchor
+adjustments distinguish start and end alignment. Replacing content can retain its window
+and scroll position. Leading or trailing entries of weight zero, such as a search field
+or activity indicator, stay outside the row budget. No separate recycling opt-in is needed.
+
 On windows marked `ctx.window.is_mobile`, scrollables replace a left-button press with
 `events::Press::Pending {id, position}`. A stationary press requests a commit after 150
 milliseconds; a quick release requests a commit before the release is forwarded. Moving more
@@ -240,3 +258,16 @@ Developers exploring PTSD are encouraged to review these examples to understand 
 https://discord.gg/53ERRpS4S4
 
 Join the Discord server to ask questions, discuss development, or share projects.
+
+## Shared asynchronous work
+
+`Task::spawn` runs worker-thread work. `Task::defer` retains UI-thread asynchronous work
+without spawning a thread. Cloned handles await the same stored result; dropping the last
+local handle cancels that work. `next()` explicitly consumes the result for existing
+single-consumer callers. `Task::select` waits for one operation from a vector, removing only
+that completed operation. `Task::try_poll` checks readiness without waiting.
+
+`Value::shared(initial)` creates observable local state. `set` updates its shared value;
+clones observe changes independently. `value()` reads the latest snapshot and establishes
+the observation baseline. `next()` waits for a subsequent update, including equal values;
+`changed()` waits until the value differs. Updates coalesce while an observer is inactive.

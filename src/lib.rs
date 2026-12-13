@@ -21,6 +21,7 @@ pub mod content;
 pub mod icons;
 pub mod avatar;
 pub mod number;
+pub use number::Value;
 pub mod input;
 pub mod selection;
 pub mod task;

@@ -19,6 +19,7 @@ impl Selectable {
         Self(Stack::default(), emitters::Selectable::new(selectable, group_id))
     }
 
+    pub fn id(&self) -> uuid::Uuid {self.1.id()}
     pub fn is_selected(&self) -> bool {self.1.1.4}
 }
 

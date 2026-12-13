@@ -1,5 +1,6 @@
 #![allow(clippy::large_enum_variant)]
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures::channel::oneshot;
 use image::{ImageBuffer, Rgba, ColorType};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
@@ -11,9 +12,22 @@ use serde::{Serialize, Serializer, Deserialize, Deserializer};
 
 use std::sync::{Arc, Mutex, Weak};
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Read;
+
+use crate::task::Task;
 
 type JpegData = (Arc<[u8]>, (u32, u32));
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrubPhase {Start, Move, End}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlaybackAction {Toggle, Scrub(f32, ScrubPhase)}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlaybackBadge {Loading, Unplayable, Play, None}
 
 /// A shared, local review of one immutable media source. Approval is a contiguous
 /// prefix of complete frames; a renderer must never play beyond that prefix.
@@ -438,22 +452,27 @@ impl Gif {
 pub enum MessageContent {Text(String), Sticker(Sticker), Gif(Gif), Photo(Photo), Video(Video), System(SystemMessage)}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Eq, Hash)]
-pub enum SystemMessage {MemberAdded(Name), MemberLeft(Name)}
+pub enum SystemMessage {MemberAdded(Name), MemberLeft(Name), Announcement {author: Name, text: String}}
 impl SystemMessage {
     pub fn member(&self) -> Name {
-        match self {Self::MemberAdded(name) | Self::MemberLeft(name) => *name}
+        match self {
+            SystemMessage::MemberAdded(name) | SystemMessage::MemberLeft(name) => *name,
+            SystemMessage::Announcement {author, ..} => *author,
+        }
     }
     pub fn text(&self, username: &str) -> String {
         match self {
-            Self::MemberAdded(_) => format!("{username} was added"),
-            Self::MemberLeft(_) => format!("{username} left"),
+            SystemMessage::MemberAdded(_) => format!("{username} was added"),
+            SystemMessage::MemberLeft(_) => format!("{username} left"),
+            SystemMessage::Announcement {text, ..} => text.clone(),
         }
     }
     pub fn text_for(&self, viewer: Name, username: &str) -> String {
         if self.member() != viewer {return self.text(username);}
         match self {
-            Self::MemberAdded(_) => "You were added".into(),
-            Self::MemberLeft(_) => "You left".into(),
+            SystemMessage::MemberAdded(_) => "You were added".into(),
+            SystemMessage::MemberLeft(_) => "You left".into(),
+            SystemMessage::Announcement {text, ..} => text.clone(),
         }
     }
 }
@@ -475,5 +494,227 @@ impl Event for SendEvent {
     fn pass(&self, _ctx: &mut Context, children: &mut [prism::events::ChildEvent<'_, Self>]) {
         for child in children {*child.event = Some(self.clone());}
     }
+}
+
+
+#[derive(Debug, Clone)]
+pub struct GifBatch {
+    pub gifs: Vec<Gif>,
+    pub more: bool,
+    pub next_offset: usize,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GifError {NoApiKey, Unavailable,}
+
+#[derive(Clone)]
+pub struct Gifs(Arc<Mutex<GifCache>>);
+impl Gifs {
+    pub fn new(key: Option<String>) -> Self {
+        Gifs(Arc::new(Mutex::new(GifCache {
+            key, client: ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build(),
+            entries: BTreeMap::new(), recent: VecDeque::new(), bytes: 0,
+            downloading: 0, waiting: Vec::new(),
+        })))
+    }
+
+    pub fn get(ctx: &Context) -> Gifs {ctx.resource_or_default()}
+
+    pub fn failed(&self, url: &str) {
+        let mut cache = self.0.lock().unwrap();
+        if let Some(CacheEntry::Ready(bytes)) = cache.entries.remove(url) {cache.bytes -= bytes.len();}
+        cache.recent.retain(|entry| entry != url);
+        cache.entries.insert(url.to_owned(), CacheEntry::Failed(Instant::now()));
+    }
+
+    pub fn set_api_key(&self, key: &str) {self.0.lock().unwrap().key = Some(key.to_owned());}
+
+    /// Validate a pasted link using the same bounded download cache as GIF playback.
+    pub fn resolve(&self, url: String) -> Task<Option<Gif>> {
+        let gifs = self.clone();
+        Task::spawn(move || {
+            let bytes =
+                futures::executor::block_on(GifLoad { url: url.clone(), gifs }.next()).ok()?;
+            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Gif).ok()?;
+            let (width, height) = (image.width(), image.height());
+            if width == 0 || height == 0 {return None;}
+            Some(Gif { id: url.clone(), preview: url.clone(), url, width, height })
+        })
+    }
+
+    /// Original media bytes, sharing the bounded download cache used by playback.
+    pub async fn bytes(&self, gif: &Gif) -> Result<Arc<[u8]>, String> {
+        GifLoad {url: gif.url.clone(), gifs: self.clone()}.next().await
+            .map_err(|_| "This GIF could not be downloaded. Please try again.".to_string())
+    }
+
+    pub fn search(&self, query: Option<String>, offset: usize) -> Task<Result<GifBatch, GifError>> {
+        let (key, client) = {
+            let cache = self.0.lock().unwrap();
+            (cache.key.clone(), cache.client.clone())
+        };
+        Task::spawn(move || {
+            let key = key.filter(|key| !key.is_empty()).ok_or(GifError::NoApiKey)?;
+            let endpoint = if query.is_some() { "search" } else { "trending" };
+            let mut request = client
+                .get(&format!("https://api.giphy.com/v1/gifs/{endpoint}"))
+                .query("api_key", &key)
+                .query("limit", "24")
+                .query("offset", &offset.to_string())
+                .query("rating", "g");
+            if let Some(query) = &query {request = request.query("q", query);}
+            let body: serde_json::Value = request.call().ok()
+                .and_then(|response| response.into_json().ok())
+                .ok_or(GifError::Unavailable)?;
+            let data =
+                body.get("data").and_then(|value| value.as_array()).ok_or(GifError::Unavailable)?;
+            let total = body.get("pagination").and_then(|value| value.get("total_count"))
+                .and_then(|value| value.as_u64());
+            let mut batch = GifBatch {
+                gifs: Vec::new(),
+                failures: Vec::new(),
+                next_offset: offset + data.len(),
+                more: !data.is_empty() && total.is_none_or(|n| ((offset + data.len()) as u64) < n),
+            };
+            for (index, value) in data.iter().enumerate() {
+                let parse = || {
+                    let text =
+                        |v: &serde_json::Value, key: &str| v.get(key)?.as_str().map(str::to_owned);
+                    let number =
+                        |v: &serde_json::Value, key: &str| v.get(key)?.as_str()?.parse().ok();
+                    let images = value.get("images")?;
+                    let full = images.get("fixed_width")?;
+                    let small = images.get("fixed_width_small").unwrap_or(full);
+                    Some(Gif {
+                        id: text(value, "id")?,
+                        url: text(full, "url")?,
+                        width: number(full, "width")?,
+                        height: number(full, "height")?,
+                        preview: text(small, "url")?,
+                    })
+                };
+                match parse() {
+                    Some(gif) => batch.gifs.push(gif),
+                    None => {
+                        batch.failures.push(format!("GIF {} has invalid metadata", offset + index))
+                    }
+                }
+            }
+            Ok(batch)
+        })
+    }
+}
+impl Default for Gifs {
+    fn default() -> Self {
+        Gifs(Arc::new(Mutex::new(GifCache {
+            key: option_env!("GIPHY_API_KEY").filter(|key| !key.trim().is_empty()).map(str::to_owned),
+            client: ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build(),
+            entries: BTreeMap::new(),
+            recent: VecDeque::new(),
+            bytes: 0,
+            downloading: 0,
+            waiting: Vec::new(),
+        })))
+    }
+}
+impl std::fmt::Debug for Gifs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {f.write_str("Gifs")}
+}
+
+#[derive(Debug, Clone)]
+pub struct GifLoad {
+    url: String,
+    gifs: Gifs,
+}
+impl GifLoad {
+    pub fn new(gifs: Gifs, url: String) -> Self {GifLoad {url, gifs}}
+
+    pub async fn next(&mut self) -> Result<Arc<[u8]>, Instant> {
+        loop {
+            let waiting = {
+                let mut gifs = self.gifs.0.lock().unwrap();
+                match gifs.entries.get(&self.url) {
+                    Some(CacheEntry::Ready(bytes)) => {
+                        let bytes = bytes.clone();
+                        gifs.recent.retain(|url| url != &self.url);
+                        gifs.recent.push_back(self.url.clone());
+                        return Ok(bytes);
+                    }
+                    Some(CacheEntry::Failed(at)) if at.elapsed() < Duration::from_secs(30) => {
+                        return Err(*at + Duration::from_secs(30));
+                    }
+                    _ => {}
+                }
+                if gifs.downloading < 4
+                    && !matches!(gifs.entries.get(&self.url), Some(CacheEntry::Loading))
+                {
+                    gifs.downloading += 1;
+                    gifs.entries.insert(self.url.clone(), CacheEntry::Loading);
+                    let url = self.url.clone();
+                    let owner = self.gifs.clone();
+                    let client = gifs.client.clone();
+                    std::thread::spawn(move || {
+                        let bytes = client.get(&url).call().ok().and_then(|response| {
+                            let mut bytes = Vec::new();
+                            response.into_reader().take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)
+                                .ok()?;
+                            (!bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024).then_some(bytes)
+                        });
+                        let mut gifs = owner.0.lock().unwrap();
+                        gifs.downloading -= 1;
+                        match bytes {
+                            Some(bytes) => {
+                                gifs.bytes += bytes.len();
+                                gifs.entries.insert(url.clone(), CacheEntry::Ready(bytes.into()));
+                                gifs.recent.push_back(url.clone());
+                            }
+                            None => {
+                                gifs.entries.insert(url.clone(), CacheEntry::Failed(Instant::now()));
+                            }
+                        }
+                        if gifs.entries.len() > 512 {
+                            let failed: Vec<_> = gifs.entries.iter()
+                                .filter_map(|(key, entry)| {
+                                    (key != &url && matches!(entry, CacheEntry::Failed(_)))
+                                        .then_some(key.clone())
+                                })
+                                .take(gifs.entries.len() - 512)
+                                .collect();
+                            for url in failed {gifs.entries.remove(&url);}
+                        }
+                        while (gifs.bytes > 96 * 1024 * 1024 || gifs.entries.len() > 512)
+                            && gifs.recent.len() > 1
+                        {
+                            let old = gifs.recent.pop_front().unwrap();
+                            if let Some(CacheEntry::Ready(bytes)) = gifs.entries.remove(&old) {
+                                gifs.bytes -= bytes.len();
+                            }
+                        }
+                        let waiting = std::mem::take(&mut gifs.waiting);
+                        drop(gifs);
+                        for sender in waiting {let _ = sender.send(());}
+                    });
+                }
+                let (sender, receiver) = oneshot::channel();
+                gifs.waiting.retain(|sender| !sender.is_canceled());
+                gifs.waiting.push(sender);
+                receiver
+            };
+            waiting.await.unwrap();
+        }
+    }
+}
+
+enum CacheEntry {Loading, Ready(Arc<[u8]>), Failed(Instant),}
+
+struct GifCache {
+    key: Option<String>,
+    client: ureq::Agent,
+    downloading: usize,
+    entries: BTreeMap<String, CacheEntry>,
+    recent: VecDeque<String>,
+    bytes: usize,
+    waiting: Vec<oneshot::Sender<()>>,
 }
 

@@ -16,7 +16,7 @@ impl InputField {
         error: Option<impl Drawable>, content: impl Drawable, height: f32,
     ) -> Self {
         let input = _InputField::new(default, focus, hover, error, content, height);
-        Self(Stack::default(), emitters::TextInput::new(input, true))
+        InputField(Stack::default(), emitters::TextInput::new(input, false))
     }
 
     pub fn is_focused(&self) -> bool {self.1.1.1.4}

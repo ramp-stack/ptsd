@@ -181,11 +181,7 @@ impl OnEvent<WindowEvent> for Interface {
 
 #[on_event]
 impl OnEvent<NavigationEvent> for Interface {
-    fn on(&mut self, ctx: &mut Context, mut event: NavigationEvent) -> Vec<Box<dyn DynEvent>> {
-        self.show_keyboard(ctx, ShowKeyboard::Hide);
-        if let NavigationEvent::Root(Some(root)) = &event && let Some(navigator) = self.navigator() {
-            navigator.inner().select_root(root);
-        }
+    fn on(&mut self, _ctx: &mut Context, mut event: NavigationEvent) -> Vec<Box<dyn DynEvent>> {
         if let NavigationEvent::Push(_, excluded) = &mut event {
             *excluded = match self {
                 Interface::Desktop {navigator: Some(_), ..}
@@ -193,9 +189,7 @@ impl OnEvent<NavigationEvent> for Interface {
                 _ => vec![],
             };
         }
-        // Deliver blur to the outgoing page before navigation stores or replaces it.
-        // Queuing it with ctx.emit would reach the incoming page instead.
-        prism::events![crate::events::TextInput::Focused(false), event]
+        prism::events![event]
     }
 }
 
@@ -212,7 +206,9 @@ impl OnEvent<ShowKeyboard> for Interface {
 #[on_event]
 impl OnEvent<NavigationChanged> for Interface {
     fn on(&mut self, ctx: &mut Context, event: NavigationChanged) -> Vec<Box<dyn DynEvent>> {
-        self.refresh_navigator(ctx);
+        self.show_keyboard(ctx, ShowKeyboard::Hide);
+        let root = self.pages().root_name();
+        if let Some(navigator) = self.navigator() {navigator.inner().select_root(&root);}
         prism::events![event]
     }
 }

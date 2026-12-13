@@ -129,7 +129,8 @@ impl<D: Drawable + Clone> Dismissible<D> {
         if matches!(mouse.state, MouseState::Pressed(_) | MouseState::Moved) {
             self.momentum = None;
         }
-        let consumed = if matches!(mouse.state, MouseState::Scroll(..)) && self.momentum.is_some()
+        let consumed = if matches!(mouse.state, MouseState::Scroll(..) | MouseState::ScrollMomentum(..))
+            && self.momentum.is_some()
             && (mouse.position.is_none() || mouse.position == self.momentum) {true}
         else if let Some(area) = area {self.track(mouse, area, handle, now)}
         else {false};

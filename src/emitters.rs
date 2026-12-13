@@ -37,6 +37,11 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for Button<D> {
                 }
                 return prism::events![event::Button::Hover(false)];
             }
+            MouseState::ZoomStarted => {
+                self.2 = false;
+                self.3.clear();
+                return prism::events![event::Button::Hover(false), mouse];
+            }
             MouseState::Moved if !ctx.window.is_mobile => {
                 return prism::events![event::Button::Hover(mouse.position.is_some())];
             }
@@ -120,6 +125,8 @@ impl<D: Drawable + Clone> Selectable<D> {
     pub fn select(&self, ctx: &mut Context) {
         ctx.emit(event::Selectable::Pressed(self.2.to_string(), self.3.to_string()));
     }
+
+    pub fn id(&self) -> Uuid {self.2}
 }
 
 #[on_event]
@@ -180,7 +187,7 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for Slider<D> {
                 self.2 = true;
                 prism::events![event::Slider::Start(x)]
             }
-            (MouseState::Released(MouseButton::Left), _) => {
+            (MouseState::Released(MouseButton::Left) | MouseState::ZoomStarted, _) => {
                 self.2 = false;
                 self.3.clear();
                 prism::events![incoming]
@@ -222,11 +229,11 @@ impl<D: Drawable + Clone> OnEvent<WindowEvent> for Slider<D> {
 
 #[derive(Debug, Component, Clone)]
 #[events(event::Selectable, event::TextInput, MouseEvent, KeyboardEvent, WindowEvent, event::Press)]
-pub struct TextInput<D: Drawable + Clone>(Stack, pub D, #[skip] Option<bool>, #[skip] Press);
+pub struct TextInput<D: Drawable + Clone>(Stack, pub D, #[skip] bool, #[skip] Press);
 impl<D: Drawable + Clone> TextInput<D> {
-    pub fn new(child: D, requires_focus: bool) -> Selectable<Self> {
+    pub fn new(child: D, focused: bool) -> Selectable<Self> {
         Selectable::new(
-            Self(Stack::default(), child, requires_focus.then_some(false), Press::default()),
+            TextInput(Stack::default(), child, focused, Press::default()),
             uuid::uuid!("123e4567-e89b-12d3-a456-426614174000"),
         )
     }
@@ -236,10 +243,8 @@ impl<D: Drawable + Clone> TextInput<D> {
 impl<D: Drawable + Clone> OnEvent<event::Selectable> for TextInput<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::Selectable) -> Vec<Box<dyn DynEvent>> {
         if let event::Selectable::Selected(selected) = incoming {
-            if let Some(focus) = &mut self.2 {
-                if *focus == selected {return prism::events![incoming];}
-                *focus = selected;
-            }
+            if self.2 == selected {return prism::events![incoming];}
+            self.2 = selected;
             return prism::events![event::TextInput::Focused(selected), incoming];
         }
         prism::events![incoming]
@@ -249,11 +254,9 @@ impl<D: Drawable + Clone> OnEvent<event::Selectable> for TextInput<D> {
 #[on_event]
 impl<D: Drawable + Clone> OnEvent<event::TextInput> for TextInput<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::TextInput) -> Vec<Box<dyn DynEvent>> {
-        if let event::TextInput::Focused(focused) = incoming
-            && let Some(focus) = &mut self.2
-        {
-            if *focus == focused {return vec![];}
-            *focus = focused;
+        if let event::TextInput::Focused(focused) = incoming {
+            if self.2 == focused {return vec![];}
+            self.2 = focused;
         }
         prism::events![incoming]
     }
@@ -267,18 +270,18 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for TextInput<D> {
         let mut events: Vec<Box<dyn DynEvent>> = vec![];
         match mouse.state {
             MouseState::Pressed(MouseButton::Left) if mouse.position.is_some() => {
-                if self.2 != Some(true) {
-                    if let Some(focus) = &mut self.2 {*focus = true;}
+                if !self.2 {
+                    self.2 = true;
                     events.push(Box::new(event::TextInput::Focused(true)));
                 }
             }
             MouseState::Pressed(MouseButton::Left) if mouse.position.is_none() && !mobile => {
-                if self.2 != Some(false) {
-                    if let Some(focus) = &mut self.2 {*focus = false;}
+                if self.2 {
+                    self.2 = false;
                     events.push(Box::new(event::TextInput::Focused(false)));
                 }
             }
-            MouseState::Moved | MouseState::Scroll(..) if !mobile && !self.2.unwrap_or_default() => {
+            MouseState::Moved | MouseState::Scroll(..) if !mobile && !self.2 => {
                 events.push(Box::new(event::TextInput::Hover(mouse.position.is_some())));
             }
             _ => {}
@@ -314,10 +317,8 @@ impl<D: Drawable + Clone> OnEvent<KeyboardEvent> for TextInput<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: KeyboardEvent) -> Vec<Box<dyn DynEvent>> {
         if matches!(incoming.state, KeyboardState::Pressed | KeyboardState::Repeated) {
             let key = incoming.key.clone();
-            return match self.2 {
-                Some(false) => vec![],
-                _ => prism::events![incoming, event::TextInput::Edited(key)],
-            };
+            if !self.2 {return vec![];}
+            return prism::events![incoming, event::TextInput::Edited(key)];
         }
         prism::events![incoming]
     }
@@ -393,6 +394,7 @@ impl<D: Drawable + Clone> OnEvent<MouseEvent> for Scrollable<D> {
                 // Finish at the visible offset; never snap to the finger on release.
                 self.stop();
             }
+            MouseState::ZoomStarted | MouseState::Zoom(_) | MouseState::ZoomEnded => self.stop(),
             _ => if incoming.position.is_none() {self.stop();},
         }
         let mut events = self.2.mouse(ctx.window.is_mobile, incoming);
@@ -451,7 +453,8 @@ impl<D: Drawable + Clone> OnEvent<WindowEvent> for Scrollable<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: WindowEvent) -> Vec<Box<dyn DynEvent>> {
         let mut events = Vec::new();
         if matches!(incoming, WindowEvent::Focused(false) | WindowEvent::Resized(_)) {self.stop();}
-        if matches!(incoming, WindowEvent::Focused(false)) && let Some(cancel) = self.2.cancel() {
+        if matches!(incoming, WindowEvent::Focused(false) | WindowEvent::Resized(_))
+            && let Some(cancel) = self.2.cancel() {
             events.push(Box::new(cancel) as Box<dyn DynEvent>);
         }
         events.push(Box::new(incoming));
@@ -602,6 +605,7 @@ pub struct DeferredPress {
     target: Option<(Uuid, bool)>,
     gesture: Option<Gesture>,
     confirmed: bool,
+    claimed_momentum: bool,
 }
 
 impl Clone for DeferredPress {
@@ -621,6 +625,16 @@ impl DeferredPress {
 
     pub fn mouse(&mut self, mobile: bool, mut mouse: MouseEvent) -> Vec<Box<dyn DynEvent>> {
         let mut events: Vec<Box<dyn DynEvent>> = Vec::new();
+        if let MouseState::ScrollMomentum(x, y) = mouse.state {
+            if self.claimed_momentum {return events;}
+            mouse.state = MouseState::Scroll(x, y);
+        }
+        if mouse.state == MouseState::ScrollStarted {self.claimed_momentum = false;}
+        if matches!(mouse.state, MouseState::ZoomStarted | MouseState::Zoom(_) | MouseState::ZoomEnded) {
+            if let Some(cancel) = self.cancel() {events.push(Box::new(cancel));}
+            events.push(Box::new(mouse));
+            return events;
+        }
         // An ancestor already resolved this gesture. Bypass only its replayed
         // press, not later hardware input if a page changes before release.
         if std::mem::take(&mut self.confirmed)
@@ -642,6 +656,8 @@ impl DeferredPress {
         // fields and rows cannot steal a gesture while scrolling is undecided.
         if self.claimed() {
             if mouse.state == MouseState::Released(MouseButton::Left) {
+                // Releasing the control must not transfer its inertial tail to the page.
+                self.claimed_momentum = mobile;
                 self.target = None;
                 self.gesture = None;
             }
@@ -731,6 +747,7 @@ impl DeferredPress {
 
     pub fn cancel(&mut self) -> Option<event::Press> {
         self.confirmed = false;
+        self.claimed_momentum = false;
         self.gesture = None;
         self.target.take().map(|(id, _)| event::Press::Cancel(id))
     }
