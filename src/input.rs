@@ -7,10 +7,15 @@ use crate::media::SendEvent;
 
 #[derive(Debug, Clone)]
 pub struct ComposerDraft {
-    pub id: Uuid,
     pub text: String,
-    pub attachments: Vec<(Uuid, SendEvent)>,
-    pub preparing: bool,
+    pub attachments: Vec<SendEvent>,
+}
+
+pub trait SendFn: FnMut(&mut Context, &mut ComposerDraft) -> Result<(), String> + dyn_clone::DynClone + 'static {}
+impl<F: FnMut(&mut Context, &mut ComposerDraft) -> Result<(), String> + Clone + 'static> SendFn for F {}
+dyn_clone::clone_trait_object!(SendFn);
+impl std::fmt::Debug for dyn SendFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {f.write_str("SendFn")}
 }
 
 #[derive(Debug, Clone)]
@@ -32,11 +37,14 @@ impl Event for TextInputEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {Emoji, Stickers, Gifs}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageBarEvent {Panel(Panel), Hide, Paste, Remove(Uuid), Capture}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageBarEvent {
+    Panel(Panel), Hide, Paste, Remove(Uuid), Capture,
+    Error {id: Uuid, message: String}, DismissError(Uuid),
+}
 
 impl Event for MessageBarEvent {
     fn pass(&self, _ctx: &mut Context, children: &mut [prism::events::ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(*self);}
+        for child in children {*child.event = Some(self.clone());}
     }
 }

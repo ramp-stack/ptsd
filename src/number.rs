@@ -3,23 +3,22 @@ use std::rc::Rc;
 use std::pin::Pin;
 use std::cell::RefCell;
 
-use crate::task::Task;
+use futures::channel::oneshot;
 
-pub type Number = Value<f64>;
+pub type Number = Watch<f64>;
 
 /// A fixed value or a value calculated from a changing source.
 #[derive(Clone)]
-pub struct Value<T> {
+pub struct Watch<T> {
     value: T,
-    source: Option<Box<dyn ValueSource<T>>>,
+    source: Option<Box<dyn WatchSource<T>>>,
 }
-impl<T: Clone + PartialEq + 'static> Value<T> {
-    pub fn shared(value: T) -> Value<T> {
-        let changes = Task::pending();
-        Value {
+impl<T: Clone + PartialEq + 'static> Watch<T> {
+    pub fn shared(value: T) -> Watch<T> {
+        Watch {
             value: value.clone(),
-            source: Some(Box::new(SharedValue {
-                state: Rc::new(RefCell::new((value, changes.clone()))), changes,
+            source: Some(Box::new(SharedWatch {
+                state: Rc::new(RefCell::new((value, 0, Vec::new()))), revision: 0,
             })),
         }
     }
@@ -32,13 +31,12 @@ impl<T: Clone + PartialEq + 'static> Value<T> {
         self.value = value;
     }
 
-    /// `value` runs initially and after `listen` completes. `latest` is initially `None`.
-    pub fn watch<
-        S: Clone + 'static, U: 'static, L: AsyncFnMut(&mut S) -> U + Clone + 'static,
-        F: FnMut(&S, Option<&U>) -> T + Clone + 'static,
-    >(source: S, listen: L, value: F) -> Self {
-        let mut source = WatchedValue {source, latest: None, listen, value};
-        Value {value: source.value(), source: Some(Box::new(source))}
+    pub fn new<
+        S: Clone + 'static, L: AsyncFnMut(&mut S) + Clone + 'static,
+        F: FnMut(&S) -> T + Clone + 'static,
+    >(source: S, listen: L, snapshot: F) -> Self {
+        let mut source = WatchedSource {source, listen, snapshot};
+        Watch {value: source.value(), source: Some(Box::new(source))}
     }
 
     pub fn value(&mut self) -> T {
@@ -56,80 +54,80 @@ impl<T: Clone + PartialEq + 'static> Value<T> {
 
     pub async fn changed(&mut self) -> T {
         let previous = self.value.clone();
-        loop {
-            let current = self.value();
-            if current != previous {return current;}
-            self.next().await;
-        }
+        while self.value() == previous {self.next().await;}
+        self.value.clone()
     }
 }
-impl<T> From<T> for Value<T> {
-    fn from(value: T) -> Self {Value {value, source: None}}
+impl<T> From<T> for Watch<T> {
+    fn from(value: T) -> Self {Watch {value, source: None}}
 }
-impl<T: std::fmt::Debug> std::fmt::Debug for Value<T> {
+impl<T: std::fmt::Debug> std::fmt::Debug for Watch<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Value").field("value", &self.value).finish_non_exhaustive()
+        f.debug_struct("Watch").field("value", &self.value).finish_non_exhaustive()
     }
 }
 
-trait ValueSource<T> {
+trait WatchSource<T> {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>>;
     fn value(&mut self) -> T;
-    fn clone_box(&self) -> Box<dyn ValueSource<T>>;
+    fn clone_box(&self) -> Box<dyn WatchSource<T>>;
     fn set(&mut self, _value: T) -> bool {false}
 }
 
 impl<
-    T: 'static, S: Clone + 'static, U: 'static, L: AsyncFnMut(&mut S) -> U + Clone + 'static,
-    F: FnMut(&S, Option<&U>) -> T + Clone + 'static,
-> ValueSource<T> for WatchedValue<S, U, L, F> {
+    T: 'static, S: Clone + 'static, L: AsyncFnMut(&mut S) + Clone + 'static,
+    F: FnMut(&S) -> T + Clone + 'static,
+> WatchSource<T> for WatchedSource<S, L, F> {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
-        Box::pin(async {self.latest = Some(Rc::new((self.listen)(&mut self.source).await));})
+        Box::pin((self.listen)(&mut self.source))
     }
-    fn value(&mut self) -> T {(self.value)(&self.source, self.latest.as_deref())}
-    fn clone_box(&self) -> Box<dyn ValueSource<T>> {Box::new(self.clone())}
+    fn value(&mut self) -> T {(self.snapshot)(&self.source)}
+    fn clone_box(&self) -> Box<dyn WatchSource<T>> {Box::new(self.clone())}
 }
-impl<T> Clone for Box<dyn ValueSource<T>> {
+impl<T> Clone for Box<dyn WatchSource<T>> {
     fn clone(&self) -> Self {self.as_ref().clone_box()}
 }
 
-struct WatchedValue<S, U, L, F> {
+#[derive(Clone)]
+struct WatchedSource<S, L, F> {
     source: S,
-    latest: Option<Rc<U>>,
     listen: L,
-    value: F,
-}
-impl<S: Clone, U, L: Clone, F: Clone> Clone for WatchedValue<S, U, L, F> {
-    fn clone(&self) -> Self {
-        WatchedValue {
-            source: self.source.clone(), latest: self.latest.clone(),
-            listen: self.listen.clone(), value: self.value.clone(),
-        }
-    }
+    snapshot: F,
 }
 
 #[derive(Clone)]
-struct SharedValue<T> {
-    state: Rc<RefCell<(T, Task<()>)>>,
-    changes: Task<()>,
+struct SharedWatch<T> {
+    state: Rc<RefCell<(T, u64, Vec<oneshot::Sender<()>>)>>,
+    revision: u64,
 }
-impl<T: Clone + 'static> ValueSource<T> for SharedValue<T> {
+impl<T: Clone + 'static> WatchSource<T> for SharedWatch<T> {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
-        Box::pin(async {self.changes.clone().await;})
+        Box::pin(async {
+            let receiver = {
+                let mut state = self.state.borrow_mut();
+                if state.1 != self.revision {return;}
+                state.2.retain(|sender| !sender.is_canceled());
+                let (sender, receiver) = oneshot::channel();
+                state.2.push(sender);
+                receiver
+            };
+            let _ = receiver.await;
+        })
     }
     fn value(&mut self) -> T {
         let state = self.state.borrow();
-        self.changes = state.1.clone();
+        self.revision = state.1;
         state.0.clone()
     }
-    fn clone_box(&self) -> Box<dyn ValueSource<T>> {Box::new(self.clone())}
+    fn clone_box(&self) -> Box<dyn WatchSource<T>> {Box::new(self.clone())}
     fn set(&mut self, value: T) -> bool {
-        let changes = {
+        let waiting = {
             let mut state = self.state.borrow_mut();
             state.0 = value;
-            std::mem::replace(&mut state.1, Task::pending())
+            state.1 = state.1.wrapping_add(1);
+            std::mem::take(&mut state.2)
         };
-        changes.finish(());
+        for sender in waiting {let _ = sender.send(());}
         true
     }
 }

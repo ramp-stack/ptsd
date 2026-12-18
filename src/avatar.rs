@@ -1,5 +1,5 @@
 //! Avatar data and changing values shared independently of native rendering.
-use media::{Image, ImageFormat, Pixel};
+use maverick_os::{Image, ImageFormat, Pixel};
 use image::{ImageBuffer, Rgba};
 use base64::{engine::general_purpose, Engine as _};
 use serde::de::{self, MapAccess, Visitor};
@@ -9,65 +9,12 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use crate::icons::Icons;
 
-/// An avatar snapshot or an avatar supplied by a changing source.
-#[derive(Clone)]
-pub struct AvatarValue {
-    content: AvatarContent,
-    source: Option<Box<dyn AvatarSource>>,
-}
-
-impl AvatarValue {
-    pub fn watch<S, L, F>(source: S, listen: L, value: F) -> Self
-    where S: Clone + 'static, L: AsyncFnMut(&mut S) + Clone + 'static,
-        F: FnMut(&S) -> AvatarContent + Clone + 'static,
-    {
-        let mut source = WatchedAvatar {source, listen, value};
-        Self {content: source.value(), source: Some(Box::new(source))}
+#[derive(Debug, Clone)]
+pub enum AvatarEvent {Upload(uuid::Uuid), Set(uuid::Uuid, AvatarContent)}
+impl prism::events::Event for AvatarEvent {
+    fn pass(&self, _: &mut prism::Context, children: &mut [prism::events::ChildEvent<'_, AvatarEvent>]) {
+        for child in children {*child.event = Some(self.clone());}
     }
-
-    pub fn current(&mut self) -> AvatarContent {
-        if let Some(source) = &mut self.source {self.content = source.value();}
-        self.content.clone()
-    }
-
-    pub fn set_content(&mut self, content: AvatarContent) {self.content = content;}
-
-    pub async fn changed(&mut self) -> AvatarContent {
-        let Some(source) = &mut self.source else {return std::future::pending().await};
-        loop {
-            let content = source.value();
-            if content != self.content {return content;}
-            source.next().await;
-        }
-    }
-}
-impl From<AvatarContent> for AvatarValue {
-    fn from(content: AvatarContent) -> Self {Self {content, source: None}}
-}
-impl fmt::Debug for AvatarValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AvatarValue").field("content", &self.content).finish_non_exhaustive()
-    }
-}
-trait AvatarSource {
-    fn value(&mut self) -> AvatarContent;
-    fn next(&mut self) -> std::pin::Pin<Box<dyn Future<Output = ()> + '_>>;
-    fn clone_box(&self) -> Box<dyn AvatarSource>;
-}
-impl Clone for Box<dyn AvatarSource> {
-    fn clone(&self) -> Self {self.as_ref().clone_box()}
-}
-#[derive(Clone)]
-struct WatchedAvatar<S, L, F> {source: S, listen: L, value: F}
-impl<S, L, F> AvatarSource for WatchedAvatar<S, L, F>
-where S: Clone + 'static, L: AsyncFnMut(&mut S) + Clone + 'static,
-    F: FnMut(&S) -> AvatarContent + Clone + 'static,
-{
-    fn value(&mut self) -> AvatarContent {(self.value)(&self.source)}
-    fn next(&mut self) -> std::pin::Pin<Box<dyn Future<Output = ()> + '_>> {
-        Box::pin((self.listen)(&mut self.source))
-    }
-    fn clone_box(&self) -> Box<dyn AvatarSource> {Box::new(self.clone())}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +44,11 @@ impl Default for AvatarContent {
 }
 
 impl AvatarContent {
+    pub fn group(image: Option<image::RgbaImage>) -> Self {
+        image.map(AvatarContent::from)
+            .unwrap_or(AvatarContent::Icon(Icons::Group, AvatarIconStyle::Secondary))
+    }
+
     pub fn icon(icon: Icons, style: AvatarIconStyle) -> Self {AvatarContent::Icon(icon, style)}
 
     pub fn image(image: Image) -> Self {AvatarContent::Image(Self::thumbnail(&image))}
@@ -185,6 +137,30 @@ impl<'de> Visitor<'de> for AvatarContentVisitor {
             }
             Some(other) => Err(de::Error::unknown_field(other, &["Icon", "Image"])),
             None => Err(de::Error::custom("empty AvatarContent")),
+        }
+    }
+}
+
+impl From<image::RgbaImage> for AvatarContent {
+    fn from(image: image::RgbaImage) -> Self {
+        AvatarContent::Image(Image::new(image.dimensions(), image.pixels().map(|pixel| {
+            let [red, green, blue, alpha] = pixel.0;
+            Pixel {red, green, blue, alpha}
+        }).collect()))
+    }
+}
+impl From<Option<image::RgbaImage>> for AvatarContent {
+    fn from(image: Option<image::RgbaImage>) -> Self {
+        image.map(AvatarContent::from).unwrap_or_default()
+    }
+}
+impl From<AvatarContent> for Option<image::RgbaImage> {
+    fn from(avatar: AvatarContent) -> Self {
+        match avatar {
+            AvatarContent::Image(image) => Some(image::RgbaImage::from_raw(
+                image.dimensions.0, image.dimensions.1, image.as_ref().to_vec(),
+            ).unwrap()),
+            AvatarContent::Icon(..) => None,
         }
     }
 }

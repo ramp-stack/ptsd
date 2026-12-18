@@ -7,7 +7,7 @@ use prism::events::{ChildEvent, Event};
 use uuid::Uuid;
 
 /// Presentation data for a selectable row, independent of application actions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SelectorItem {
     pub title: String,
     pub subtitle: String,

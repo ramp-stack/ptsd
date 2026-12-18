@@ -564,12 +564,11 @@ impl ContentChildren {
         let mut first_visible = None;
         for row in 0..self.total() {
             let height = self.height(row..row + 1);
-            if height == 0.0 {continue;}
             if y + height >= top - 160.0 && y <= bottom + 160.0 {
                 range.start = range.start.min(row);
                 range.end = row + 1;
             }
-            if first_visible.is_none() && y + height >= top {first_visible = Some(row);}
+            if height > 0.0 && first_visible.is_none() && y + height >= top {first_visible = Some(row);}
             y += height;
         }
         let first = first_visible.unwrap_or(self.total().saturating_sub(1));

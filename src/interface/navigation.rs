@@ -1,13 +1,15 @@
 use dyn_clone::clone_trait_object;
 use prism::Context;
-use prism::drawable::{Component, Drawable, Instruction, LayoutTree, Rect};
-use prism::events::{ListenCallback, ListenFuture, ChildEvent, DynEvent, Event, OnEvent, on_event};
+use prism::drawable::{Component, Drawable, Instruction, Layout, LayoutTree, Rect};
+use prism::events::{ChildEvent, DynEvent, Event, EventHandler, ListenCallback, ListenFuture, OnEvent, on_event};
 
 use std::any::Any;
 
 use crate::display::{EitherOr, Enum};
 use crate::layout::{Offset, Padding, Size, Stack};
 use crate::utils::Callback;
+
+pub type FlowEvent = fn(&mut Flow, &mut Context, Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>>;
 
 type PageContent = EitherOr<Enum<Box<dyn AppPage>>, Option<Box<dyn FlowContainer>>>;
 
@@ -116,18 +118,57 @@ impl Drawable for Box<dyn AppPage> {
     }
 }
 
-#[derive(Debug, Component, Clone)]
+#[derive(Debug, Clone)]
 pub struct Flow {
     layout: Stack,
     pub current: Option<Box<dyn AppPage>>,
-    #[skip] pub stored: Vec<Box<dyn AppPage>>,
-    #[skip] pub index: usize,
+    pub stored: Vec<Box<dyn AppPage>>,
+    pub index: usize,
+    on_event: Option<FlowEvent>,
 }
 
 impl Flow {
-    pub fn new(mut pages: Vec<Box<dyn AppPage>>) -> Self {
-        Flow {layout: Stack::default(), current: Some(pages.remove(0)), stored: pages, index: 0}
+    pub fn new(mut pages: Vec<Box<dyn AppPage>>, on_event: Option<FlowEvent>) -> Self {
+        Flow {layout: Stack::default(), current: Some(pages.remove(0)), stored: pages, index: 0, on_event}
     }
+}
+
+impl Component for Flow {
+    fn children_mut(&mut self) -> Vec<&mut dyn Drawable> {
+        self.current.as_mut().map(|page| page as &mut dyn Drawable).into_iter().collect()
+    }
+    fn children(&self) -> Vec<&dyn Drawable> {
+        self.current.as_ref().map(|page| page as &dyn Drawable).into_iter().collect()
+    }
+    fn layout(&mut self) -> &mut dyn Layout {&mut self.layout}
+    fn listen(&mut self) -> ListenFuture<'_, Flow> {
+        let Some(current) = &mut self.current else {return Box::pin(std::future::pending());};
+        Box::pin(async move {
+            let callback = (**current).changed().await;
+            Box::new(move |target: &mut Flow, ctx: &mut Context| {
+                if let Some(current) = &mut target.current {
+                    callback(current.as_mut().as_any_mut(), ctx);
+                }
+            }) as ListenCallback<Flow>
+        })
+    }
+    fn dispatch_event(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
+        let events = match self.on_event {
+            Some(on_event) => on_event(self, ctx, event),
+            None => vec![event],
+        };
+        events.into_iter().flat_map(|event| EventHandler::dispatch(self, ctx, event)).collect()
+    }
+}
+
+impl AppPage for Flow {
+    fn before_navigation(&mut self, ctx: &mut Context, event: &NavigationEvent) -> bool {
+        self.current.as_mut().is_none_or(|page| page.before_navigation(ctx, event))
+    }
+}
+
+impl FlowContainer for Flow {
+    fn flow(&mut self) -> &mut Flow {self}
 }
 
 #[on_event]
