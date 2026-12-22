@@ -3,12 +3,17 @@ use prism::Context;
 use prism::events::Event;
 use uuid::Uuid;
 
+use std::{any::Any, sync::Arc};
+
 use crate::media::SendEvent;
+
+pub type PreparedAttachment = Arc<dyn Any + Send + Sync>;
+pub type PrepareFn = fn(&SendEvent) -> Option<PreparedAttachment>;
 
 #[derive(Debug, Clone)]
 pub struct ComposerDraft {
     pub text: String,
-    pub attachments: Vec<SendEvent>,
+    pub attachments: Vec<(SendEvent, Option<PreparedAttachment>)>,
 }
 
 pub trait SendFn: FnMut(&mut Context, &mut ComposerDraft) -> Result<(), String> + dyn_clone::DynClone + 'static {}

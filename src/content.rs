@@ -518,6 +518,7 @@ impl ContentChildren {
     pub fn recycle_viewport(&mut self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) {
         if bound.2 <= 0.0 || bound.3 <= 0.0 || self.showing.is_empty() {return;}
         let prefix = self.prefix();
+        let suffix = self.groups.len() - self.suffix();
         let prefix_children = self.groups[..prefix].iter().map(|group| group.len()).sum::<usize>();
         let visible = self.groups.iter().zip(&self.selected)
             .filter(|(_, selected)| selected.is_some()).map(|(group, _)| group.len()).sum::<usize>();
@@ -529,11 +530,13 @@ impl ContentChildren {
         let top = bound.1 - offset.1;
         let bottom = top + bound.3;
         let mut position = 0;
+        let mut branch = 0;
         let mut anchor = None;
         for index in 0..self.groups.len() {
+            if index == prefix {branch += 1;}
+            if index == suffix {branch += 1;}
             let weight = self.builders[index].0;
-            if let Some(selected) = &self.selected[index] && weight > 0
-                && let Some(branch) = self.child_index(index) {
+            if let Some(selected) = &self.selected[index] && weight > 0 {
                 let branches = &layout.1[branch..branch + self.groups[index].len()];
                 let start = position + selected.start;
                 let end = position + selected.end;
@@ -554,6 +557,7 @@ impl ContentChildren {
                     }
                 } else {self.heights[start..end].fill(Some(0.0));}
             }
+            if self.selected[index].is_some() {branch += self.groups[index].len();}
             position += weight;
         }
         self.anchor = anchor;
@@ -563,6 +567,7 @@ impl ContentChildren {
         let mut range = self.total()..self.total();
         let mut first_visible = None;
         for row in 0..self.total() {
+            if y > bottom + 160.0 && first_visible.is_some() {break;}
             let height = self.height(row..row + 1);
             if y + height >= top - 160.0 && y <= bottom + 160.0 {
                 range.start = range.start.min(row);

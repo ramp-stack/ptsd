@@ -22,7 +22,7 @@ impl<T: Clone + fmt::Debug + 'static> Invitations<T> {
     pub fn new(
         url: impl Fn(T) -> String + 'static, parse: impl Fn(&str) -> Option<T> + 'static,
         on_open: impl Fn(&mut Context, T) + 'static,
-    ) -> Self {
+    ) -> Invitations<T> {
         Invitations {
             url: Rc::new(url), parse: Rc::new(parse), on_open: Rc::new(on_open),
             inbox: Rc::new(RefCell::new(InvitationInbox {
@@ -50,6 +50,22 @@ impl<T: Clone + fmt::Debug + 'static> Invitations<T> {
         let invitations = self.clone();
         hardware.listen_app_links(move |url| invitations.receive(url))
     }
+
+    pub fn changed(&mut self) -> ListenFuture<'_, Invitations<T>> {
+        Box::pin(async move {
+            let mut changed = self.inbox.borrow().changed.clone();
+            while self.inbox.borrow().queue.is_empty() {changed.next().await;}
+            Box::new(|target: &mut Invitations<T>, ctx: &mut Context| {
+                let payload = {
+                    let mut inbox = target.inbox.borrow_mut();
+                    let (url, payload) = inbox.queue.pop_front().unwrap();
+                    inbox.pending.remove(&url);
+                    payload
+                };
+                (target.on_open)(ctx, payload);
+            }) as ListenCallback<Invitations<T>>
+        })
+    }
 }
 
 impl<T> fmt::Debug for Invitations<T> {
@@ -61,15 +77,12 @@ impl<T> fmt::Debug for Invitations<T> {
 #[derive(Clone)]
 pub struct InvitationLinks<T> {
     inner: Box<dyn Drawable>,
-    on_open: InvitationAction<T>,
-    inbox: Rc<RefCell<InvitationInbox<T>>>,
+    invitations: Invitations<T>,
 }
 
 impl<T> InvitationLinks<T> {
-    pub fn new(inner: impl Drawable, invitations: Invitations<T>) -> Self {
-        InvitationLinks {
-            inner: Box::new(inner), on_open: invitations.on_open, inbox: invitations.inbox,
-        }
+    pub fn new(inner: impl Drawable, invitations: Invitations<T>) -> InvitationLinks<T> {
+        InvitationLinks {inner: Box::new(inner), invitations}
     }
 }
 
@@ -99,24 +112,16 @@ impl<T: Clone + fmt::Debug + 'static> Drawable for InvitationLinks<T> {
     }
     fn changed(&mut self) -> ListenFuture<'_> {
         Box::pin(async move {
-            let inbox = self.inbox.clone();
+            let (invitations, inner) = (&mut self.invitations, &mut self.inner);
             let mut waits: Vec<ListenFuture<'_>> = vec![
                 Box::pin(async move {
-                    let mut changed = inbox.borrow().changed.clone();
-                    while inbox.borrow().queue.is_empty() {changed.next().await;}
+                    let callback = invitations.changed().await;
                     Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                        let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
-                        let payload = {
-                            let mut inbox = target.inbox.borrow_mut();
-                            let (url, payload) = inbox.queue.pop_front().unwrap();
-                            inbox.pending.remove(&url);
-                            payload
-                        };
-                        (target.on_open)(ctx, payload);
+                        callback(&mut target.downcast_mut::<InvitationLinks<T>>().unwrap().invitations, ctx);
                     }) as ListenCallback
                 }),
                 Box::pin(async move {
-                    let callback = self.inner.as_mut().changed().await;
+                    let callback = inner.as_mut().changed().await;
                     Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
                         callback(target.downcast_mut::<InvitationLinks<T>>().unwrap().inner.as_mut().as_any_mut(), ctx);
                     }) as ListenCallback

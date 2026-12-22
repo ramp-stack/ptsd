@@ -145,7 +145,7 @@ impl<D: Drawable + Clone> OnEvent<event::Press> for Selectable<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::Press) -> Vec<Box<dyn DynEvent>> {
         match incoming {
             event::Press::Pending {id, position} => self.4.pending(id, position),
-            event::Press::Commit(_) => {},
+            event::Press::Commit(_) | event::Press::ScrollPending {..} => {},
             event::Press::Claim(_) => {}
             event::Press::Cancel(id) => {self.4.cancel(id);}
         }
@@ -211,6 +211,9 @@ impl<D: Drawable + Clone> OnEvent<event::Press> for Slider<D> {
                     ctx.emit(event::Press::Claim(id));
                     return prism::events![event::Slider::Start(x)];
                 }
+            }
+            event::Press::ScrollPending {position, id} => {
+                if position.is_some() {ctx.emit(event::Press::Claim(id));}
             }
             event::Press::Commit(_) | event::Press::Claim(_) => {}
             event::Press::Cancel(id) => if self.3.cancel(id) {self.2 = false;},
@@ -296,7 +299,7 @@ impl<D: Drawable + Clone> OnEvent<event::Press> for TextInput<D> {
     fn on(&mut self, _ctx: &mut Context, incoming: event::Press) -> Vec<Box<dyn DynEvent>> {
         match incoming {
             event::Press::Pending {id, position} => self.3.pending(id, position),
-            event::Press::Commit(_) => {},
+            event::Press::Commit(_) | event::Press::ScrollPending {..} => {},
             event::Press::Claim(_) => {}
             event::Press::Cancel(id) => {self.3.cancel(id);}
         }
@@ -437,6 +440,7 @@ impl<D: Drawable + Clone> OnEvent<event::Press> for Scrollable<D> {
                 self.stop();
                 if ctx.window.is_mobile && position.is_some() {self.0.drag.begin();}
             }
+            event::Press::ScrollPending {..} => self.stop(),
             event::Press::Commit(_) => self.stop(),
             _ => {}
         }
@@ -724,7 +728,7 @@ impl DeferredPress {
     pub fn press(&mut self, incoming: event::Press) -> Vec<Box<dyn DynEvent>> {
         let mut events: Vec<Box<dyn DynEvent>> = Vec::new();
         match incoming {
-            event::Press::Pending {id, position} => {
+            event::Press::Pending {id, position} | event::Press::ScrollPending {id, position} => {
                 if let Some(cancel) = self.cancel() {events.push(Box::new(cancel));}
                 if let Some(position) = position {self.begin(id, position);}
             }

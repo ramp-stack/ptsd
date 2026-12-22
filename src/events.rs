@@ -5,6 +5,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Press {
     Pending {id: Uuid, position: Option<(f32, f32)>},
+    /// Offer wheel ownership without activating a pointer control.
+    ScrollPending {id: Uuid, position: Option<(f32, f32)>},
     Commit(Uuid),
     Claim(Uuid),
     Cancel(Uuid),
@@ -12,9 +14,12 @@ pub enum Press {
 
 impl Event for Press {
     fn pass(&self, ctx: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        let Self::Pending {id, position} = *self else {
-            for child in children {*child.event = Some(*self);}
-            return;
+        let (id, position) = match *self {
+            Press::Pending {id, position} | Press::ScrollPending {id, position} => (id, position),
+            _ => {
+                for child in children {*child.event = Some(*self);}
+                return;
+            }
         };
         let mouse = MouseEvent {position, state: MouseState::Pressed(MouseButton::Left)};
         let mut events = vec![None; children.len()];
@@ -22,7 +27,10 @@ impl Event for Press {
             .map(|(child, event)| ChildEvent {area: child.area, event}).collect();
         mouse.pass(ctx, &mut slots);
         for (child, mouse) in children.iter_mut().zip(events) {
-            *child.event = mouse.map(|mouse| Self::Pending {id, position: mouse.position});
+            *child.event = mouse.map(|mouse| match self {
+                Press::ScrollPending {..} => Press::ScrollPending {id, position: mouse.position},
+                _ => Press::Pending {id, position: mouse.position},
+            });
         }
     }
 }
