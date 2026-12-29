@@ -42,4 +42,5 @@ icons! {
     Leave => "leave", Capture => "capture",
     Mute => "mute", Unmute => "unmute",
     Report => "report", Envelope => "envelope", ChangeUser => "change_user",
+    RemoveUser => "remove_user",
 }
